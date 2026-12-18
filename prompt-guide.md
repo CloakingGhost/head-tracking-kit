@@ -1,11 +1,9 @@
-# 헤드트래킹 스플랫 — 한 번에 최종 결과까지 가는 프롬프트와 재사용 가이드
+# 헤드트래킹 스플랫 — 프롬프트 가이드
 
-## 1. 처음부터 이렇게 프롬프트했다면
-
-아래를 한 번에 보내면 시행착오 없이 최종 결과에 도달할 수 있다. 핵심은 **결과물의 형태, 고정점, 확장 영역 처리, UI, 수치**를 처음에 명시하는 것이다.
+## 1. 프롬프트
 
 ```
-이 릴스처럼 만들고 싶어: https://www.instagram.com/share/HPBuAQ1U7
+레퍼런스: https://www.instagram.com/share/HPBuAQ1U7
 
 [목표]
 이미지 한 장을 가우시안 스플랫으로 변환하고, 웹캠 헤드트래킹(MediaPipe)으로
@@ -34,7 +32,14 @@
 [화면/UI]
 - 장면이 웹페이지 전체를 꽉 채우게 해. 설명글, 버튼, 슬라이더, 확대 표시 등 UI는 전부 제거.
 - 좌측 하단에 큰 흰색 글자 "BORING", 그 오른쪽에 아래 문단, 그 아래 밑줄 친 링크.
-  (문단 내용은 별도 첨부)
+'''
+Literally the most boring website you gonna see. Nothing to buy,
+nothing to book, nothing happens. Move your head and the screen
+pretends to be a window, which is still the most exciting thing here.
+Please lower your expectations accordingly.
+
+<u>Book Your Charter →</u>
+'''
 
 [검증]
 - 주기 전에 원본 이미지와 나란히 비교해서 검토해.
@@ -42,11 +47,6 @@
 - 스플랫 데이터(불투명도·스케일·색감)를 임의로 보정하지 마. 원본 그대로 써.
 ```
 
-### 왜 이 프롬프트가 통하는가
-- **고정점 위치**를 명시하지 않으면 전경이 고정되고 배경이 통으로 흔들린다.
-- **확장 영역 비노출**을 명시하지 않으면 원본 밖 생성 공간의 자글거림이 보인다.
-- **수치(0.5, 95%)**를 주면 감으로 조정하는 왕복이 사라진다.
-- **검증 기준**을 주면 경량 캡처만 보고 "됐다"고 하지 않는다.
 
 ## 2. 다른 이미지로 재사용하기 (내 컴퓨터에서 화면까지)
 
@@ -62,7 +62,7 @@
 - 깊이감이 있는 장면(복도, 방, 골목)이 효과적이다. 전경/배경 구분이 뚜렷할수록 좋다.
 
 **② Colab에서 SHARP 실행**
-- 노트북: https://colab.research.google.com/drive/18wvT9agA4111zwqjalJaqeXHpdSQZZBc (T4 GPU 런타임)
+- 노트북(or PC): https://colab.research.google.com (T4 GPU 런타임)
 - 셀 1: ml-sharp 클론·설치 (약 5분)
 - 셀 2: 이미지 업로드
 - 셀 3: `sharp predict -i 이미지 -o 출력폴더` 실행 → .ply 생성 (약 63MB)
@@ -76,7 +76,7 @@ npx @playcanvas/splat-transform input.ply output.sog
 - 63MB → 약 11MB. 웹 로딩에 적합하다.
 
 **④ 뷰어 화면 만들기 (내 컴퓨터에서)**
-- 재사용 키트(head-tracking-reuse-kit.zip)의 `index.html`이 최종 뷰어 소스다. 상단 CONFIG만 바꾸면 된다. 구조:
+- head-tracking-kit.zip의 `index.html`이 최종 뷰어 소스다. 상단 CONFIG만 바꾸면 된다. 구조:
   - Three.js + Spark 번들 로드
   - `corridor.sog`를 SplatMesh로 로드
   - MediaPipe Face Mesh로 얼굴 위치 추적 → 오프액시스 프러스텀 카메라

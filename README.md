@@ -1,4 +1,4 @@
-# 헤드트래킹 스플랫 재사용 키트
+# 헤드트래킹 스플랫 키트
 
 최종본(전체화면, 움직임 0.5 고정, 확대 최소 95%, 얼굴 미리보기 없음,
 확장 생성 영역 비노출)을 다른 이미지로 다시 만드는 키트입니다.
@@ -8,6 +8,7 @@
 ## 먼저 실행해 보기 (내 컴퓨터)
 
 Windows: `start.bat` 더블클릭 (Python 필요)
+Mac: `start.command` 더블클릭 (Python 필요)
 또는 이 폴더에서:
 
 ```
@@ -65,3 +66,7 @@ python -m http.server 8000
 - 샘플 복도 이미지 출처: Derelict Corridor Megascans Sample
   https://www.fab.com/listings/d825ff9c-77da-45a4-9619-c989e6dfdda6
 - 처음부터 한 번에 최종본까지 가는 프롬프트는 `prompt-guide.md` 참고.
+
+
+## 블로그
+- https://cloakinghost.tistory.com/210
