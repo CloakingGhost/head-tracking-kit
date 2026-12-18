@@ -1,0 +1,825 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<link rel="icon" href="data:," />
+<title>헤드트래킹 프로토타입</title>
+<!-- Fullscreen reel layout: no explanatory UI at all -- the scene fills
+     the viewport, camera head tracking starts automatically on page
+     entry (permission prompt immediately; demo sweep + drag remain as
+     silent fallbacks if the camera is denied), and the movement size
+     is fixed at 0.5 and the zoom floor is 95% (never displayed).
+     Only the reel copy sits over the scene, spaced
+     like the reference: BORING bottom-left, the paragraph right beside
+     it, both bottom-aligned with a narrow inset from the frame edges.
+     Bold sight angle, expanded space still never shown. The previous
+     version only translated the eye a little with the pivot at the door,
+     so the angle barely changed. Now the sight direction itself swings:
+     eye translation PLUS a window-center pan (yaw/pitch) in the same
+     direction, strong enough that at the extreme the foreground wall on
+     one side leaves the frame entirely (the hatched region in the
+     user's diagram) while the opposite wall/window takes over. The
+     budget for that swing comes from a narrower neutral framing
+     (central 64% of the original height, was 84%): the margin between
+     the neutral frame and the hard limit is spent on angle instead of
+     on showing more of the still image. The hard limit is unchanged --
+     the frustum edge ratio may not exceed 90% of the original
+     half-angle tangent (tan(hfov/2)=0.818, tan(vfov/2)=0.448) at any
+     depth from a conservative nearest depth of 1.6m outward, in all
+     four directions, so the SHARP-expanded/generated band (which
+     bleeds inside the original frame boundary) is never shown. Eye and
+     pan are scaled down together by one factor lambda whenever their
+     combination would cross that limit (nearest-depth edge and
+     asymptotic slope both checked; edge ratio is monotonic in depth,
+     so those two bounds cover every depth). Verified numerically over
+     aspect 0.45-2.6, zoom 0.9-1.8, sensitivity max: worst edge ratio
+     0.900. At desktop aspect ~1.6 the foreground sweeps ~25% of the
+     frame width, taking the left wall's inner corner from ~21% of the
+     width to off-frame. The hybrid/single layer modes get the same
+     treatment: crop 64%, eye+pan, lambda clamp keeping the frustum
+     cross-section within the central 90% of the original image rect
+     at every layer depth. Interior disocclusion (behind the left
+     wall) is still SHARP-filled -- that is the parallax effect itself.
+     Gaussian splat rebuild: corridor.sog is the CLEAN original
+     (corridor_clean.sog -- SHARP rerun on the un-annotated source image,
+     so the colored outlines baked into the first splat are gone; Apple
+     SHARP on Colab T4, then splat-transform to SOG, 1,179,648 gaussians;
+     corridor-lite.sog is a 10% decimation of the same clean file for
+     software-GL fallback) rendered with Spark
+     (three.js). assets/spark-bundle.js is a local classic-script bundle of
+     three 0.180 + @sparkjsdev/spark 2.4.0 (ESM-only upstream, bundled with
+     bun --format=iife) exposing window.SparkLib. The SHARP scene sits in
+     OpenCV camera coords (x right, y down, z forward, camera at origin,
+     tan(hfov/2)=0.818, tan(vfov/2)=0.448 measured from the decoded means);
+     the mesh is flipped 180deg about x into three.js coords and the head
+     tracker moves the eye with an off-axis frustum anchored to a virtual
+     window plane. That plane is the pivot (fixed point): points on it stay
+     put on screen while nearer geometry sweeps past. Decoded metric depths
+     put the foreground walls at ~2.6-3.2m and the end-wall door at ~20.5m,
+     so the pivot sits at the door (D=20), like the reel -- anchoring it in
+     the foreground (the old D=3.1) made the whole background swing instead.
+     The hybrid-layer mode anchors its frustum to the door layer the same
+     way. Face Mesh loads lazily AFTER camera permission so a slow CDN can
+     never block the prompt. -->
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html,body{margin:0;height:100%;overflow:hidden;background:#10130f;color:#fff;
+    font-family:Helvetica,Arial,-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",sans-serif;}
+  .stage{position:fixed;inset:0;height:100dvh;overflow:hidden;
+    background:linear-gradient(180deg,#3a4038,#22261f 55%,#191c16);
+    touch-action:none;cursor:grab}
+  .stage:active{cursor:grabbing}
+  #gl{position:absolute;inset:0;pointer-events:none}
+  #gl canvas{display:block;width:100%;height:100%}
+  .vignette{position:absolute;inset:0;pointer-events:none;
+    background:radial-gradient(125% 95% at 50% 45%,transparent 68%,rgba(4,8,5,.34) 100%)}
+  /* Reel copy, spaced like the reference frame: a narrow inset from the
+     left/right/bottom edges, BORING occupying the left ~40% of the width,
+     the paragraph starting just right of it (~46%) and ending near 76%,
+     tops and bottoms of the two blocks roughly aligned. */
+  .reel-copy{position:absolute;left:1.8vw;right:1.8vw;
+    bottom:calc(1.8vh + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
+    display:flex;align-items:flex-end;gap:3vw;pointer-events:none;z-index:1}
+  .bigword{flex:none;color:#fff;font-weight:800;
+    font-size:clamp(54px,10vw,200px);letter-spacing:-.03em;line-height:.92;
+    text-shadow:0 2px 18px rgba(0,0,0,.35)}
+  .stage-caption{flex:0 1 min(30vw,520px);margin:0 0 .55vw;color:#fff;
+    font-weight:700;font-size:clamp(12px,1.02vw,16.5px);line-height:1.34;
+    letter-spacing:-.01em;text-shadow:0 1px 8px rgba(0,0,0,.65)}
+  .stage-caption .charter{display:block;margin-top:1.15em;font-weight:600}
+  .stage-caption .charter u{text-underline-offset:3px}
+  /* Camera feed is tracking input only -- it is never shown on screen.
+     Kept at 1px/opacity 0 (not display:none) so the browser keeps
+     decoding frames for Face Mesh. */
+  #cam{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+  @media (max-width:640px){
+    .reel-copy{left:16px;right:16px;
+      bottom:calc(14px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
+      flex-direction:column;align-items:flex-start;gap:10px}
+    .bigword{font-size:19vw}
+    .stage-caption{flex:none;max-width:94vw;font-size:12.5px;line-height:1.45;margin:0}
+    .stage-caption .charter{margin-top:9px}
+  }
+</style>
+</head>
+<body>
+<main class="stage" id="stage" aria-label="가우시안 스플랫 장면. 카메라 헤드트래킹으로 둘러볼 수 있습니다">
+  <div id="gl"></div>
+  <div class="vignette"></div>
+  <div class="reel-copy">
+    <!-- 문구 교체 지점 1: 큰 글자 -->
+    <div class="bigword">BORING</div>
+    <!-- 문구 교체 지점 2: 설명 문단 -->
+    <p class="stage-caption">Literally the most boring website you gonna see. Nothing to buy, nothing to book, nothing happens. Move your head and the screen pretends to be a window, which is still the most exciting thing here. Please lower your expectations accordingly.
+      <span class="charter"><u>Book Your Charter →</u></span>
+    </p>
+  </div>
+  <!-- tracking input only; the camera image is not displayed -->
+  <video id="cam" playsinline muted aria-hidden="true"></video>
+</main>
+
+<script>
+(function(){
+  "use strict";
+  var stage = document.getElementById('stage');
+  var glBox = document.getElementById('gl');
+  var video = document.getElementById('cam');
+  /* ================= 재사용 설정 (여기만 바꾸면 됩니다) =================
+     새 이미지로 바꿀 때:
+     1) assets/scene.sog 를 새 .sog 파일로 교체 (파일명 유지가 가장 쉬움)
+     2) PIVOT_D 를 새 장면 안쪽 깊은 지점(고정점)의 거리(m)로 조정
+        - 복도 예시: 끝벽 문 약 20m. 작은 방이면 5~10부터 시도하세요.
+        - 너무 작으면 배경이 통으로 흔들리고, 너무 크면 전경이 덜 쓸립니다.
+     3) 화면 문구는 아래 HTML의 .bigword / .stage-caption 에서 교체
+     TAN_H/TAN_V 는 SHARP가 추정한 원본 화각(tan(화각/2))입니다.
+     복도 이미지 기준값이며, 가로세로 비율이 크게 다른 이미지면
+     비율에 맞춰 조정해야 확장 영역 제한이 정확해집니다.
+     ===================================================================== */
+  var CONFIG = {
+    SPLAT_URL: 'assets/scene.sog',
+    SPLAT_LITE_URL: 'assets/scene-lite.sog',  // 경량본이 없으면 SPLAT_URL과 같게 두세요
+    MOVEMENT: 0.5,        // 움직임 크기 (최종본 고정값)
+    PIVOT_D: 20,          // 고정점 깊이(m)
+    TAN_H: 0.818, TAN_V: 0.448,
+    NEAREST_D: 1.6,       // 가장 가까운 전경 거리(m) 추정
+    SAFE: 0.90,           // 원본 화각의 90% 안쪽만 노출 (확장 영역 숨김)
+    VIEW_CROP: 0.64       // 기본 화면은 원본 중앙 64% (움직임 여유 확보)
+  };
+  var SENS = CONFIG.MOVEMENT;
+
+  var target = {x:0, y:0};
+  var current = {x:0, y:0};
+  var targetZoom = 1, currentZoom = 1;
+  var mode = 'demo';
+  var demoStart = performance.now();
+  var reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var sceneMode = 'splat';         // 'splat' | 'hybrid' | 'single'
+  var hybrid = true;               // false = all layers at one depth (comparison)
+  var explodeAmt = 0, explodeTarget = 0;
+
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+  /* Soft saturation at a hard geometric limit: linear up to 80% of the
+     limit, then easing asymptotically toward it, so hitting the original
+     frame boundary feels like slowing to a stop instead of a plateau.
+     The result never exceeds the limit. */
+  function softLimit(v, max){
+    if (!(max > 0)) return 0;
+    var a = Math.abs(v), knee = 0.8 * max;
+    if (a <= knee) return v;
+    var over = (a - knee) / (0.2 * max);
+    return (v < 0 ? -1 : 1) * max * (0.8 + 0.2 * Math.tanh(over));
+  }
+  var effX = 0, effY = 0;   // eye position after the frame limit
+  function setMode(m){
+    mode = m;
+    if (m === 'pointer' || m === 'gyro') targetZoom = 1;
+  }
+
+
+  /* =====================================================================
+     Hybrid layers. Each entry: texture crop rect in the padded canvas
+     (x0,y0 top-left .. x1,y1 bottom-right, normalized), and its depth z.
+     Planes are scaled by (EYE_BASE_Z - z) / EYE_BASE_Z so at the neutral
+     eye every layer projects exactly onto the original image; moving the
+     eye then shifts near layers more than far ones (occlusion reveal).
+     ===================================================================== */
+  var EYE_BASE_Z = 2.45;
+  var IMG_ASPECT = 16 / 9;
+  var LAYERS = [];  // 재사용 키트: 스플랫 전용 (복도 레이어 제거)
+  LAYERS.forEach(function(L){ L.curZ = L.z; L.mesh = null; });
+
+  var THREE = null;   // set when the Spark bundle arrives (lazy-loaded)
+  var softwareGL = false;
+  var renderer = null, scene = null, camera = null;
+  var splatScene = null, splatMesh = null, sparkRef = null, lastSplatMs = 0;
+  var splatReady = false, splatFailed = false, lastSplatRenderAt = 0;
+  var splatFrameShown = false;
+  var particles = null, particleBase = null;
+  var aspect = 1.6;
+  var layersLoaded = 0;
+
+  function layoutLayers(){
+    // Cover-fit the IMAGE region onto the screen plane (z=0, halfH=1).
+    // The padded canvas is larger: the image occupies the central
+    // 0.1429..0.8571 of it, and the padding extends past the frame edges
+    // so off-axis eye movement never reveals a gap.
+    var IMG_FRAC = 0.8571 - 0.1429;
+    var halfH = Math.max(1, aspect / IMG_ASPECT) / IMG_FRAC;
+    var halfW = halfH * IMG_ASPECT;
+    LAYERS.forEach(function(L, i){
+      if (!L.mesh) return;
+      var k = (EYE_BASE_Z - L.curZ) / EYE_BASE_Z;
+      var w = 2 * halfW * k * (L.x1 - L.x0);
+      var h = 2 * halfH * k * (L.y1 - L.y0);
+      L.mesh.scale.set(w, h, 1);
+      var cx = ((L.x0 + L.x1) - 1) * halfW * k;
+      var cy = (1 - (L.y0 + L.y1)) * halfH * k;
+      // explode: fan layers sideways by depth rank
+      cx += (i - (LAYERS.length - 1) / 2) * 0.34 * explodeAmt * k;
+      L.mesh.position.set(cx, cy, L.curZ);
+    });
+  }
+
+  function makeDotTexture(){
+    var c = document.createElement('canvas'); c.width = c.height = 64;
+    var g = c.getContext('2d');
+    var rg = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    rg.addColorStop(0, 'rgba(255,246,220,1)');
+    rg.addColorStop(0.4, 'rgba(255,240,205,0.5)');
+    rg.addColorStop(1, 'rgba(255,240,205,0)');
+    g.fillStyle = rg; g.fillRect(0, 0, 64, 64);
+    return new THREE.CanvasTexture(c);
+  }
+
+  function initScene(){
+    if (!THREE) return false;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: false });
+    } catch (e) { return false; }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.setClearColor(0x22261f, 1);
+    if ('outputColorSpace' in renderer && THREE.SRGBColorSpace) renderer.outputColorSpace = THREE.SRGBColorSpace;
+    glBox.appendChild(renderer.domElement);
+
+    // report the GPU actually rendering this page; software rasterizers
+    // (no GPU) get a lighter render target so the page stays responsive
+    try {
+      var gl = renderer.getContext();
+      var ext = gl.getExtension('WEBGL_debug_renderer_info');
+      var name = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+      softwareGL = /swiftshader|llvmpipe|software/i.test(name || '');
+    } catch (e) { /* renderer name unavailable */ }
+    if (softwareGL) renderer.setPixelRatio(0.45);
+
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(50, aspect, 0.08, 60);
+
+    var loader = new THREE.TextureLoader();
+    var planeGeo = new THREE.PlaneGeometry(1, 1);
+    LAYERS.forEach(function(L, i){
+      loader.load(L.file, function(tex){
+        if ('colorSpace' in tex && THREE.SRGBColorSpace) tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        var mat = new THREE.MeshBasicMaterial({
+          map: tex, transparent: !L.opaque, depthWrite: !!L.opaque,
+          toneMapped: false
+        });
+        L.mesh = new THREE.Mesh(planeGeo, mat);
+        L.mesh.renderOrder = i;
+        scene.add(L.mesh);
+        layoutLayers();
+        layersLoaded++;
+      });
+    });
+
+    /* dust motes floating between layers, for extra depth cue */
+    var N = 220, pos = new Float32Array(N * 3);
+    particleBase = [];
+    var seed = 424242;
+    function rnd(){ seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+    for (var i = 0; i < N; i++){
+      var bx = (rnd() - 0.5) * 3.4, by = (rnd() - 0.5) * 1.9, bz = -0.3 - rnd() * 2.8;
+      particleBase.push({ x: bx, y: by, z: bz, p: rnd() * Math.PI * 2 });
+      pos[i * 3] = bx; pos[i * 3 + 1] = by; pos[i * 3 + 2] = bz;
+    }
+    var pg = new THREE.BufferGeometry();
+    pg.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    particles = new THREE.Points(pg, new THREE.PointsMaterial({
+      map: makeDotTexture(), color: 0xffeec4, size: 0.02, transparent: true, opacity: 0.4,
+      depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true
+    }));
+    particles.renderOrder = 10;
+    scene.add(particles);
+
+    /* ---- Gaussian splat scene (Spark) ---- */
+    splatScene = new THREE.Scene();
+    splatScene.background = new THREE.Color(0x191c16);
+    try {
+      var spark = new window.SparkLib.SparkRenderer({
+        renderer: renderer,
+        enableLod: false,
+        autoUpdate: !softwareGL,
+        maxPixelRadius: softwareGL ? 96 : 320,
+        minSortIntervalMs: softwareGL ? 60000 : 60
+      });
+      sparkRef = spark;
+      splatScene.add(spark);
+      loadSplat();
+    } catch (e) {
+      splatFailed = true;
+    }
+
+    resize(true);
+    return true;
+  }
+
+  function onSplatReady(mesh){
+    splatReady = true;
+    lastSplatRenderAt = 0;
+    if (softwareGL) requestSplatUpdate();
+  }
+  function requestSplatUpdate(){
+    if (!sparkRef || !splatScene || !camera) return;
+    sparkRef.update({ scene: splatScene, camera: camera })
+      .then(function(){ lastSplatRenderAt = 0; })
+      .catch(function(){});
+  }
+  function onSplatFrameShown(){
+    splatFrameShown = true;
+  }
+  function onSplatError(){
+    if (splatReady || splatFailed) return;
+    splatFailed = true;
+    if (sceneMode === 'splat') setSceneMode('hybrid');
+  }
+  function makeSplatMesh(options){
+    options.onLoad = onSplatReady;
+    splatMesh = new window.SparkLib.SplatMesh(options);
+    splatMesh.quaternion.set(1, 0, 0, 0);   // OpenCV (y down, z fwd) -> three.js
+    splatScene.add(splatMesh);
+    if (splatMesh.initialized && splatMesh.initialized.catch)
+      splatMesh.initialized.catch(function(){
+        if (options.fileBytes && !splatReady){
+          // retry once through Spark's own URL loader
+          splatScene.remove(splatMesh);
+          makeSplatMesh({ url: softwareGL ? CONFIG.SPLAT_LITE_URL : CONFIG.SPLAT_URL });
+        } else onSplatError();
+      });
+  }
+  function loadSplat(){
+    var url = softwareGL ? CONFIG.SPLAT_LITE_URL : CONFIG.SPLAT_URL;
+    // fetch with progress, then hand the bytes to Spark
+    if (!window.fetch || !window.ReadableStream){
+      makeSplatMesh({ url: softwareGL ? CONFIG.SPLAT_LITE_URL : CONFIG.SPLAT_URL });
+      return;
+    }
+    fetch(url).then(function(res){
+      if (!res.ok || !res.body) throw new Error('fetch ' + res.status);
+      var total = Number(res.headers.get('Content-Length')) || 11400000;
+      var reader = res.body.getReader();
+      var chunks = [], got = 0;
+      function step(){
+        return reader.read().then(function(r){
+          if (r.done){
+            var bytes = new Uint8Array(got), off = 0;
+            chunks.forEach(function(c){ bytes.set(c, off); off += c.length; });
+            makeSplatMesh({ fileBytes: bytes, fileType: 'pcsogszip' });
+            return;
+          }
+          chunks.push(r.value); got += r.value.length;
+          return step();
+        });
+      }
+      return step();
+    }).catch(function(){ if (!splatReady) makeSplatMesh({ url: softwareGL ? CONFIG.SPLAT_LITE_URL : CONFIG.SPLAT_URL }); });
+  }
+
+  function resize(force){
+    var w = stage.clientWidth, h = stage.clientHeight;
+    if (!w || !h) return;
+    aspect = w / h;
+    if (renderer){
+      renderer.setSize(w, h);
+      layoutLayers();
+    }
+  }
+  window.addEventListener('resize', function(){ resize(false); });
+  if (window.ResizeObserver) new ResizeObserver(function(){ resize(false); }).observe(stage);
+
+  var sceneOk = false;
+  function startScene(){
+    try { sceneOk = initScene(); } catch (e) { sceneOk = false; }
+    /* WebGL unavailable: the reel copy stays over the dark stage and
+       camera tracking still runs, there is just no scene to move. */
+  }
+  /* The Spark bundle is ~3.4MB; load it after first paint so the reel
+     copy and the camera prompt are not held up by it. */
+  (function loadBundle(){
+    function inject(){
+      var sc = document.createElement('script');
+      sc.src = 'assets/spark-bundle.js';
+      sc.onload = function(){
+        THREE = (window.SparkLib && window.SparkLib.THREE) || null;
+        startScene();
+      };
+      sc.onerror = function(){ /* renderer failed to load; stage stays dark */ };
+      document.head.appendChild(sc);
+    }
+    if (document.readyState === 'complete') setTimeout(inject, 0);
+    else window.addEventListener('load', function(){ setTimeout(inject, 0); });
+  })();
+
+  /* ---------- scene mode: splat / hybrid layers / single image ---------- */
+  function setSceneMode(m){
+    sceneMode = m;
+    hybrid = (m !== 'single');
+    if (renderer){
+      renderer.setPixelRatio(softwareGL ? (m === 'splat' ? 0.45 : 1)
+        : Math.min(window.devicePixelRatio || 1, m === 'splat' ? 1.5 : 2));
+      resize(true);
+    }
+  }
+
+  /* ---------- render loop ----------
+     Demo sweeps the eye like the reel: window angle -> center -> far
+     right (left wall slides away, inner door reveals) -> sweep left
+     (wall covers it again) -> center. */
+  function demoPose(t){
+    var ph = (t % 9.4) / 9.4;
+    function seg(a, b, va, vb){
+      if (ph <= a) return va;
+      if (ph >= b) return vb;
+      var u = (ph - a) / (b - a);
+      u = u * u * (3 - 2 * u);
+      return va + (vb - va) * u;
+    }
+    var x;
+    if (ph < 0.16) x = seg(0, 0.16, -0.6, 0);
+    else if (ph < 0.36) x = seg(0.16, 0.36, 0, 0.98);
+    else if (ph < 0.55) x = seg(0.36, 0.55, 0.98, 0.9);
+    else if (ph < 0.86) x = seg(0.55, 0.86, 0.9, -0.98);
+    else x = seg(0.86, 1, -0.98, -0.6);
+    return { x: x, y: Math.sin(t * 0.55) * 0.2,
+             zoom: Math.max(0.95, 1.02 + Math.sin(t * 0.42 - 1) * 0.05) };   // zoom floor: 95%
+  }
+  function frame(now){
+    if (mode === 'demo' && !reduceMotion){
+      var pose = demoPose((now - demoStart) / 1000);
+      target.x = pose.x; target.y = pose.y; targetZoom = pose.zoom;
+    }
+    current.x += (target.x - current.x) * 0.075;
+    current.y += (target.y - current.y) * 0.075;
+    currentZoom += (targetZoom - currentZoom) * 0.06;
+    explodeAmt += (explodeTarget - explodeAmt) * 0.09;
+
+    // animate layer depths toward hybrid / single targets
+    var layoutDirty = Math.abs(explodeTarget - explodeAmt) > 0.0005;
+    LAYERS.forEach(function(L){
+      var tz = hybrid ? L.z : -2.0;
+      if (Math.abs(tz - L.curZ) > 0.0005){
+        L.curZ += (tz - L.curZ) * 0.08;
+        layoutDirty = true;
+      }
+    });
+    if (layoutDirty) layoutLayers();
+
+    var s = SENS;
+    if (sceneOk && sceneMode === 'splat' && splatScene){
+      /* Eye at the SHARP camera origin, translated by head tracking.
+         The off-axis frustum is anchored to a virtual window plane at
+         depth D (the end-wall door, ~20.5m decoded; foreground walls
+         ~2.6-3.2m, lamp ~4.6m, meter column ~5.2m). Half-extents come
+         from the measured SHARP fov (tan h/2=0.818, tan v/2=0.448),
+         cover-fit to the stage. Approaching (ezS<0) expands the near
+         walls around the door.
+
+The bold-angle / expanded-space limit math is below, at boldAxis. */
+      var D = CONFIG.PIVOT_D, nearS = 0.08;
+      var TAN_H = CONFIG.TAN_H, TAN_V = CONFIG.TAN_V, NEAREST_D = CONFIG.NEAREST_D;
+      var SAFE = CONFIG.SAFE, VIEW_CROP = CONFIG.VIEW_CROP;
+      var fwdS = (currentZoom - 1) * 1.05;
+      var halfH0 = D * TAN_V * VIEW_CROP, halfW0 = D * TAN_H * VIEW_CROP;
+      var halfHS = Math.min(halfH0, halfW0 / aspect);
+      var halfWS = halfHS * aspect;
+      function minFwd(half, tan){
+        var L = tan * NEAREST_D;
+        return (L * D - half * NEAREST_D) / (L - half);
+      }
+      fwdS = Math.max(fwdS, minFwd(halfWS, TAN_H * SAFE), minFwd(halfHS, TAN_V * SAFE));
+      /* Bold sight angle: eye translation PLUS window-center pan (yaw /
+         pitch) in the same direction. Eye right + pan right sweeps the
+         foreground left wall clean out of the frame while the right
+         wall/window takes over (and vice versa); the door drifts toward
+         the opposite side instead of staying pinned. The narrower
+         neutral crop (64%) is what pays for the swing. Expanded-space
+         limit unchanged: the frustum edge ratio must stay within
+         SAFE=90% of the original tangent at every depth >= NEAREST_D.
+         The edge ratio is monotonic in depth, so two checks bound all
+         depths: the edge at NEAREST_D, |(1-tn)*eye + tn*pan| <=
+         SAFE*tan*NEAREST_D - tn*half with tn=(NEAREST_D-fwd)/(D-fwd),
+         and the asymptotic slope, |pan-eye| <= SAFE*tan*(D-fwd)-half.
+         Eye and pan scale down together by lambda (soft-kneed) when
+         their combination would cross either bound, so approaching /
+         high sensitivity saturate at the limit instead of revealing
+         generated space. Verified numerically: worst edge ratio 0.900
+         over aspect 0.45-2.6, zoom 0.9-1.8, sensitivity max. */
+      var tnS = (NEAREST_D - fwdS) / (D - fwdS);
+      var uS = softLimit(current.x * s, 1.25);
+      var vS = softLimit(current.y * s, 1.25);
+      function boldAxis(eyeDes, panDes, half, tan){
+        var budget = SAFE * tan * NEAREST_D - tnS * half;
+        var combo = Math.abs((1 - tnS) * eyeDes + tnS * panDes);
+        var lam = combo > 1e-9 ? budget / combo : 9;
+        var slope = Math.abs(panDes - eyeDes);
+        if (slope > 1e-9)
+          lam = Math.min(lam, (SAFE * tan * (D - fwdS) - half) / slope);
+        var eff = lam >= 9 ? 1 : softLimit(1, Math.max(0, lam));
+        return { eye: eyeDes * eff, pan: panDes * eff, eff: eff };
+      }
+      var axS = boldAxis(0.34 * uS, -0.37 * halfWS * uS, halfWS, TAN_H);
+      var ayS = boldAxis(-0.20 * vS, 0.28 * halfHS * vS, halfHS, TAN_V);
+      var exS = axS.eye, cxS = axS.pan, eyS = ayS.eye, cyS = ayS.pan;
+      effX = uS * axS.eff; effY = vS * ayS.eff;
+      var ezS = -fwdS;
+      var distS = D + ezS;
+      camera.position.set(exS, eyS, ezS);
+      camera.quaternion.identity();
+      camera.projectionMatrix.makePerspective(
+        nearS * (-halfWS + cxS - exS) / distS, nearS * (halfWS + cxS - exS) / distS,
+        nearS * (halfHS + cyS - eyS) / distS,  nearS * (-halfHS + cyS - eyS) / distS,
+        nearS, 60
+      );
+      if (camera.projectionMatrixInverse)
+        camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+      if (!softwareGL || now - lastSplatRenderAt > 5000){
+        lastSplatRenderAt = now;
+        var t0 = performance.now();
+        renderer.render(splatScene, camera);
+        lastSplatMs = performance.now() - t0;
+        if (splatReady && !splatFrameShown) onSplatFrameShown();
+      }
+    } else if (sceneOk){
+      /* Same bold sight angle as the splat mode: frustum anchored to
+         the door layer (mid, z=-3.4), neutral framing narrowed to the
+         central 64%, and eye translation PLUS window-center pan in the
+         same direction so the foreground wall on one side leaves the
+         frame entirely at the extreme. Expanded-space limit, same
+         principle as the splat mode: the layers' padded margin is
+         inpainted (generated) space, so the frustum cross-section at
+         every layer depth must stay within the central SAFE_L=90% of
+         the original image rect. Eye distance is clamped as before
+         (approaching expands the frustum past the pivot onto the
+         background plate, retreating pushes the nearest layer's edge
+         out); then eye and pan scale down together by lambda whenever
+         |center| + half*t would exceed SAFE_L*imageHalf*k at any
+         layer, center = eye + (pan-eye)*t, t=(ez-z)/(ez-pivot).
+         Verified numerically over aspect 0.45-2.6, zoom 0.9-1.8,
+         sensitivity max: worst edge ratio 0.900, hybrid and single. */
+      var ez = EYE_BASE_Z / currentZoom;
+      var PIVOT_Z = -3.4;
+      var pivotScale = (EYE_BASE_Z - PIVOT_Z) / EYE_BASE_Z;
+      var LAYER_CROP = 0.64, SAFE_L = 0.90;
+      var halfW = aspect * pivotScale * LAYER_CROP;
+      var halfH = pivotScale * LAYER_CROP, near = 0.08;
+      var IMG_FRAC = 0.8571 - 0.1429;
+      var canvasHalfH = Math.max(1, aspect / IMG_ASPECT) / IMG_FRAC;
+      var canvasHalfW = canvasHalfH * IMG_ASPECT;
+      var imgHalfW = canvasHalfW * IMG_FRAC, imgHalfH = canvasHalfH * IMG_FRAC;
+      var ezLo = 0.2, ezHi = 10;
+      LAYERS.forEach(function(L){
+        var k = (EYE_BASE_Z - L.curZ) / EYE_BASE_Z;
+        [[halfW, imgHalfW], [halfH, imgHalfH]].forEach(function(pair){
+          var T = SAFE_L * pair[1] * k / pair[0];
+          if (Math.abs(L.curZ - PIVOT_Z) < 1e-9) return;
+          if (L.curZ < PIVOT_Z && T > 1)
+            ezLo = Math.max(ezLo, (L.curZ - T * PIVOT_Z) / (1 - T));
+          if (L.curZ > PIVOT_Z && T < 1)
+            ezHi = Math.min(ezHi, (L.curZ - T * PIVOT_Z) / (1 - T));
+        });
+      });
+      ez = clamp(ez, ezLo, Math.max(ezLo, ezHi));
+      var distP = ez - PIVOT_Z;
+      var uL = softLimit(current.x * s, 1.25);
+      var vL = softLimit(current.y * s, 1.25);
+      var exDes = 0.55 * uL, cxDes = -0.35 * halfW * uL;
+      var eyDes = -0.28 * vL, cyDes = 0.28 * halfH * vL;
+      var lamX = 9, lamY = 9;
+      LAYERS.forEach(function(L){
+        var k = (EYE_BASE_Z - L.curZ) / EYE_BASE_Z;
+        var t = (ez - L.curZ) / distP;
+        var cenX = exDes + (cxDes - exDes) * t;
+        var cenY = eyDes + (cyDes - eyDes) * t;
+        if (Math.abs(cenX) > 1e-9)
+          lamX = Math.min(lamX, (SAFE_L * imgHalfW * k - halfW * t) / Math.abs(cenX));
+        if (Math.abs(cenY) > 1e-9)
+          lamY = Math.min(lamY, (SAFE_L * imgHalfH * k - halfH * t) / Math.abs(cenY));
+      });
+      var effLX = lamX >= 9 ? 1 : softLimit(1, Math.max(0, lamX));
+      var effLY = lamY >= 9 ? 1 : softLimit(1, Math.max(0, lamY));
+      var ex = exDes * effLX, cx = cxDes * effLX;
+      var ey = eyDes * effLY, cy = cyDes * effLY;
+      effX = uL * effLX; effY = vL * effLY;
+      camera.position.set(ex, ey, ez);
+      camera.quaternion.identity();
+      camera.projectionMatrix.makePerspective(
+        near * (-halfW + cx - ex) / distP, near * (halfW + cx - ex) / distP,
+        near * (halfH + cy - ey) / distP,  near * (-halfH + cy - ey) / distP,
+        near, 60
+      );
+      if (camera.projectionMatrixInverse)
+        camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+      if (particles && !reduceMotion){
+        var attr = particles.geometry.getAttribute('position');
+        var tt = now / 1000;
+        for (var i = 0; i < particleBase.length; i++){
+          var b = particleBase[i];
+          attr.array[i * 3]     = b.x + Math.sin(tt * 0.22 + b.p) * 0.1;
+          attr.array[i * 3 + 1] = b.y + Math.sin(tt * 0.15 + b.p * 1.7) * 0.07;
+        }
+        attr.needsUpdate = true;
+      }
+      renderer.render(scene, camera);
+    }
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  /* ---------- pointer fallback ---------- */
+  var dragging = false;
+  function pointerTo(e){
+    var r = stage.getBoundingClientRect();
+    target.x = clamp(((e.clientX - r.left) / r.width - 0.5) * 2, -1, 1);
+    target.y = clamp(((e.clientY - r.top) / r.height - 0.5) * 2, -1, 1);
+  }
+  stage.addEventListener('pointerdown', function(e){
+    if (mode === 'camera') return;
+    dragging = true; stage.setPointerCapture(e.pointerId);
+    setMode('pointer'); pointerTo(e);
+  });
+  stage.addEventListener('pointermove', function(e){
+    if (mode === 'camera') return;
+    if (dragging || e.pointerType === 'mouse'){
+      if (mode !== 'pointer') setMode('pointer');
+      pointerTo(e);
+    }
+  });
+  stage.addEventListener('pointerup', function(){ dragging = false; });
+  stage.addEventListener('pointercancel', function(){ dragging = false; });
+
+  /* ---------- camera + MediaPipe Face Mesh ----------
+     Order matters: getUserMedia is called FIRST, immediately on page entry,
+     so the browser permission prompt appears right away. The Face Mesh
+     library is loaded only after permission is granted. */
+  var stream = null, faceMesh = null, camRunning = false, sending = false;
+  var trackingReady = false, promptTimer = null, camPending = false;
+  var centerOffset = {x:0, y:0}, lastRaw = null, faceSeenAt = 0;
+  var baseFaceSize = null, lastFaceSize = null, smoothFaceSize = null;
+
+
+  function stopCamera(){
+    camRunning = false; trackingReady = false;
+    if (promptTimer){ clearTimeout(promptTimer); promptTimer = null; }
+    if (stream){ stream.getTracks().forEach(function(t){ t.stop(); }); stream = null; }
+    lastRaw = null; baseFaceSize = null; lastFaceSize = null; smoothFaceSize = null;
+    setMode('demo');
+    demoStart = performance.now();
+  }
+
+  var FACE_MESH_CDNS = [
+    'https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/',
+    'https://unpkg.com/@mediapipe/face_mesh@0.4.1633559619/'
+  ];
+  var faceMeshBase = FACE_MESH_CDNS[0];
+
+  function loadScript(src){
+    return new Promise(function(resolve, reject){
+      var s = document.createElement('script');
+      var timer = setTimeout(function(){ reject(new Error('timeout')); }, 20000);
+      s.src = src; s.crossOrigin = 'anonymous';
+      s.onload = function(){ clearTimeout(timer); resolve(); };
+      s.onerror = function(){ clearTimeout(timer); reject(new Error('load failed')); };
+      document.head.appendChild(s);
+    });
+  }
+  function loadFaceMeshLib(index){
+    if (typeof FaceMesh !== 'undefined') return Promise.resolve();
+    if (index >= FACE_MESH_CDNS.length) return Promise.reject(new Error('all CDNs failed'));
+    faceMeshBase = FACE_MESH_CDNS[index];
+    return loadScript(faceMeshBase + 'face_mesh.js').then(function(){
+      if (typeof FaceMesh === 'undefined') throw new Error('FaceMesh missing');
+    }).catch(function(){ return loadFaceMeshLib(index + 1); });
+  }
+
+  var trackerRetries = 0;
+  function initTracker(){
+    return loadFaceMeshLib(0).then(function(){
+      if (!camRunning) return;
+      if (!faceMesh){
+        faceMesh = new FaceMesh({ locateFile: function(f){ return faceMeshBase + f; } });
+        faceMesh.setOptions({
+          maxNumFaces: 1, refineLandmarks: false,
+          minDetectionConfidence: 0.5, minTrackingConfidence: 0.5
+        });
+        faceMesh.onResults(onFace);
+      }
+      trackingReady = true;
+      trackerRetries = 0;
+      pump();
+    }).catch(function(){
+      /* model CDN unreachable: retry quietly a few times, the demo
+         sweep keeps the scene alive meanwhile */
+      if (camRunning && trackerRetries < 3){
+        trackerRetries++;
+        setTimeout(function(){ if (camRunning) initTracker(); }, 4000);
+      }
+    });
+  }
+
+  function cameraError(err){
+    /* Camera denied/unavailable: no UI to explain with -- the demo
+       sweep and drag/mouse control carry on instead. */
+    camRunning = false;
+    setMode('demo');
+    demoStart = performance.now();
+  }
+
+  function startCamera(){
+    if (camRunning || camPending) return;
+    if (!window.isSecureContext) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+    camPending = true;
+
+    /* If the prompt never resolves (previously blocked), give up
+       quietly after a while so a later visibility return can retry. */
+    promptTimer = setTimeout(function(){
+      promptTimer = null;
+      camPending = false;
+    }, 30000);
+
+    function request(constraints){
+      return navigator.mediaDevices.getUserMedia(constraints);
+    }
+    request({ video: { facingMode: 'user', width: {ideal: 640}, height: {ideal: 480} }, audio: false })
+    .catch(function(err){
+      if (err && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')){
+        return request({ video: true, audio: false });
+      }
+      throw err;
+    })
+    .then(function(s){
+      camPending = false;
+      if (promptTimer){ clearTimeout(promptTimer); promptTimer = null; }
+      stream = s;
+      video.srcObject = s;
+      camRunning = true;
+      setMode('camera');
+      var p = video.play();
+      if (p && p.catch) p.catch(function(){});
+      return initTracker();
+    })
+    .catch(function(err){
+      camPending = false;
+      if (promptTimer){ clearTimeout(promptTimer); promptTimer = null; }
+      if (stream){ stream.getTracks().forEach(function(t){ t.stop(); }); stream = null; }
+      camRunning = false;
+      cameraError(err);
+    });
+  }
+
+  function pump(){
+    if (!camRunning || !trackingReady || !faceMesh) return;
+    if (!sending && video.readyState >= 2){
+      sending = true;
+      faceMesh.send({image: video}).then(function(){
+        sending = false;
+        requestAnimationFrame(pump);
+      }).catch(function(){
+        sending = false;
+        setTimeout(pump, 300);
+      });
+    } else {
+      requestAnimationFrame(pump);
+    }
+  }
+
+  function onFace(results){
+    var faces = results.multiFaceLandmarks;
+    if (!faces || !faces.length) return;
+    faceSeenAt = performance.now();
+    var lm = faces[0];
+    var cx = (lm[1].x + lm[33].x + lm[263].x) / 3;
+    var cy = (lm[1].y + lm[33].y + lm[263].y) / 3;
+    var raw = { x: -(cx - 0.5) * 2, y: (cy - 0.5) * 2 };
+    if (!lastRaw) centerOffset = {x: raw.x * 0.85, y: raw.y * 0.85};
+    lastRaw = raw;
+    target.x = clamp((raw.x - centerOffset.x) * 1.9, -1, 1);
+    target.y = clamp((raw.y - centerOffset.y) * 1.9, -1, 1);
+
+    function dist(a, b){
+      var dx = a.x - b.x, dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+    var faceSize = dist(lm[33], lm[263]) + dist(lm[10], lm[152]) * 0.5;
+    smoothFaceSize = smoothFaceSize === null ? faceSize
+      : smoothFaceSize + (faceSize - smoothFaceSize) * 0.25;
+    lastFaceSize = smoothFaceSize;
+    if (!baseFaceSize) baseFaceSize = smoothFaceSize;
+    var ratio = smoothFaceSize / baseFaceSize;
+    var zoomGain = 1.25 * (SENS / 1.1);
+    targetZoom = clamp(1 + (ratio - 1) * zoomGain, 0.95, 1.8);   // zoom floor: 95%
+  }
+
+  document.addEventListener('visibilitychange', function(){
+    if (document.hidden && camRunning) stopCamera();
+    else if (!document.hidden) startCamera();
+  });
+
+  /* Camera tracking from the moment the page opens. */
+  startCamera();
+})();
+</script>
+</body>
+</html>
