@@ -5,6 +5,8 @@
 지금 들어 있는 `assets/scene.sog`는 복도 샘플이라, 그대로 실행하면
 최종본과 같은 화면이 나옵니다.
 
+https://github.com/user-attachments/assets/f9967188-6335-4fd0-8bb8-ef3b74243f6c
+
 ## 먼저 실행해 보기 (내 컴퓨터)
 
 Windows: `start.bat` 더블클릭 (Python 필요)
